@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const ROOT_DIR = path.resolve(__dirname, '..');
+const SERVE_DIR = process.argv.includes('--dist') ? path.join(ROOT_DIR, 'dist') : ROOT_DIR;
 
 const PORT = Number(process.env.PORT || 4173);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -27,9 +29,9 @@ const server = http.createServer(async (req, res) => {
     if (reqPath === '/') reqPath = '/index.html';
 
     const safePath = path.normalize(reqPath).replace(/^(\.\.[/\\])+/, '');
-    let filePath = path.join(__dirname, safePath);
+    let filePath = path.join(SERVE_DIR, safePath);
 
-    if (!filePath.startsWith(__dirname)) {
+    if (!filePath.startsWith(SERVE_DIR)) {
       res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('Forbidden');
       return;
@@ -39,7 +41,13 @@ const server = http.createServer(async (req, res) => {
     try {
       stat = await fs.stat(filePath);
     } catch {
-      filePath = path.join(__dirname, 'index.html');
+      // Only fall back to index.html for extensionless SPA routes, never missing assets
+      if (path.extname(safePath)) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Not Found');
+        return;
+      }
+      filePath = path.join(SERVE_DIR, 'index.html');
       stat = await fs.stat(filePath);
     }
 
@@ -63,5 +71,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`Campus Pulse running at http://${HOST}:${PORT}`);
+  console.log(`Campus Pulse running at http://${HOST}:${PORT} (serving ${path.basename(SERVE_DIR)})`);
 });

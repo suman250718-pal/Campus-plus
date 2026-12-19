@@ -21,6 +21,18 @@ npm start
 
 Then open [http://127.0.0.1:4173](http://127.0.0.1:4173) in your browser.
 
+## Deploy on Vercel
+
+Configured via [vercel.json](file:///Users/sumanpal/Desktop/Abhijeet%20Sir%20solved%20Dpp/project%203/vercel.json) as a static bundle:
+- **Build Command**: `npm run build`
+- **Output Directory**: `dist`
+
+To preview the production `dist/` bundle locally:
+
+```bash
+npm run preview
+```
+
 ## Validate & Test
 
 ```bash
