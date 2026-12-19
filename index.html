@@ -3,27 +3,56 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Campus Pulse — Student Action Planner</title>
-  <meta name="description" content="Turn scattered campus announcements, syllabus snippets, and personal tasks into a clear local action plan." />
+  <title>Campus Pulse — Student Action &amp; Study Tracker</title>
+  <meta name="description" content="Turn scattered campus announcements, syllabus snippets, and study sessions into a calm, focused daily action plan." />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('campus_pulse_theme_v1');
+        var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        var theme = (saved === 'dark' || saved === 'light') ? saved : (prefersDark ? 'dark' : 'light');
+        var root = document.documentElement;
+        root.setAttribute('data-theme', theme);
+        root.style.colorScheme = theme;
+        root.style.backgroundColor = theme === 'dark' ? '#000000' : '#f4f6fc';
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
   <a class="skip-link" href="#main-content">Skip to main content</a>
 
+  <!-- Ambient gradient blobs behind glass surfaces -->
+  <div class="bg-blobs" aria-hidden="true">
+    <div class="blob blob-indigo"></div>
+    <div class="blob blob-cyan"></div>
+    <div class="blob blob-violet"></div>
+  </div>
+
   <div class="app-shell">
     <!-- Top Header -->
-    <header class="top-bar">
+    <header class="top-bar glass-surface">
       <div class="top-bar-inner">
         <div class="brand">
           <div class="brand-mark" aria-hidden="true">
-            <svg viewBox="0 0 32 32" width="28" height="28" fill="none">
-              <rect width="32" height="32" rx="9" fill="#2f4fdb" />
-              <path d="M6 17h5l3-7 4 12 3-5h5" stroke="#ffffff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
+            <svg viewBox="0 0 32 32" width="30" height="30" fill="none">
+              <defs>
+                <linearGradient id="cpBrandGrad" x1="0" y1="0" x2="32" y2="32" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#6C5CE7" />
+                  <stop offset="100%" stop-color="#00D4FF" />
+                </linearGradient>
+              </defs>
+              <rect width="32" height="32" rx="10" fill="url(#cpBrandGrad)" />
+              <path d="M5.5 17.5h5l3-7 4 12 3-5h6" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
             </svg>
           </div>
-          <div>
+          <div class="brand-copy">
             <span class="brand-name">Campus Pulse</span>
-            <span class="brand-tag">Local student planner</span>
+            <span class="brand-tag">Daily study tracker</span>
           </div>
         </div>
 
@@ -36,11 +65,71 @@
         </nav>
 
         <div class="top-actions">
-          <button type="button" class="btn btn-secondary btn-sm" id="open-paste-btn">
-            <span aria-hidden="true">📋</span> Paste text
+          <button
+            type="button"
+            class="header-streak-pill"
+            id="header-streak-btn"
+            aria-label="Study streak: 0 days. View progress"
+            title="View study streak &amp; progress"
+          >
+            <span class="streak-flame-wrap" aria-hidden="true">
+              <svg class="icon-flame" viewBox="0 0 24 24" width="17" height="17" fill="none">
+                <path d="M12 2.5c.4 3.1-1.7 5-3 6.7-1.4 1.8-2.2 3.4-2.2 5.4A5.2 5.2 0 0 0 12 19.8a5.2 5.2 0 0 0 5.2-5.2c0-2.6-1.4-4.7-3.1-6.5-.4 1.3-1.2 2.1-2.1 2.4.5-2.1.4-5.2 0-8Z" fill="currentColor" />
+              </svg>
+            </span>
+            <span id="header-streak-count">0d</span>
           </button>
-          <button type="button" class="btn btn-primary btn-sm" id="open-add-task-btn">
-            <span aria-hidden="true">+</span> Add task
+
+          <button
+            type="button"
+            class="icon-btn sound-toggle-btn"
+            id="sound-toggle-btn"
+            aria-label="Mute tactile sound effects"
+            aria-pressed="true"
+            title="Toggle soft sound effects"
+          >
+            <svg class="icon-sound-on" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+              <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+              <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+            </svg>
+            <svg class="icon-sound-off" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+              <line x1="23" y1="9" x2="17" y2="15"></line>
+              <line x1="17" y1="9" x2="23" y2="15"></line>
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            class="icon-btn theme-toggle-btn"
+            id="theme-toggle-btn"
+            aria-label="Switch theme"
+            aria-pressed="false"
+            title="Toggle light or true black theme"
+          >
+            <svg class="icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79Z"></path>
+            </svg>
+          </button>
+
+          <button type="button" class="btn btn-secondary btn-sm header-paste-btn" id="open-paste-btn" aria-label="Paste text to create tasks">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="8" y="2" width="8" height="4" rx="1" ry="1"></rect>
+              <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"></path>
+            </svg>
+            <span class="btn-label-hide-xs">Paste</span>
+          </button>
+
+          <button type="button" class="btn btn-primary btn-sm" id="open-add-task-btn" aria-label="Add new task">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true">
+              <path d="M12 5v14M5 12h14"></path>
+            </svg>
+            <span class="btn-label-hide-xs">Add task</span>
           </button>
         </div>
       </div>
@@ -53,25 +142,39 @@
     </main>
 
     <!-- Mobile Bottom Navigation -->
-    <nav class="mobile-nav" aria-label="Mobile navigation">
+    <nav class="mobile-nav glass-surface" aria-label="Mobile navigation">
       <button type="button" class="mobile-nav-btn" data-nav="overview">
-        <span class="mobile-nav-icon" aria-hidden="true">🏠</span>
+        <svg class="mobile-nav-svg" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 10.5 12 3l9 7.5"></path>
+          <path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"></path>
+        </svg>
         <span>Overview</span>
       </button>
       <button type="button" class="mobile-nav-btn" data-nav="tasks">
-        <span class="mobile-nav-icon" aria-hidden="true">✓</span>
+        <svg class="mobile-nav-svg" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M9 11l3 3L22 4"></path>
+          <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path>
+        </svg>
         <span>Tasks</span>
       </button>
       <button type="button" class="mobile-nav-btn" data-nav="schedule">
-        <span class="mobile-nav-icon" aria-hidden="true">📅</span>
+        <svg class="mobile-nav-svg" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="18" rx="2"></rect>
+          <path d="M16 2v4M8 2v4M3 10h18"></path>
+        </svg>
         <span>Schedule</span>
       </button>
       <button type="button" class="mobile-nav-btn" data-nav="progress">
-        <span class="mobile-nav-icon" aria-hidden="true">📊</span>
+        <svg class="mobile-nav-svg" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 19V9M12 19V4M20 19v-7"></path>
+        </svg>
         <span>Progress</span>
       </button>
       <button type="button" class="mobile-nav-btn" data-nav="routines">
-        <span class="mobile-nav-icon" aria-hidden="true">☀️</span>
+        <svg class="mobile-nav-svg" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="4"></circle>
+          <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2"></path>
+        </svg>
         <span>Routines</span>
       </button>
     </nav>
@@ -82,10 +185,14 @@
 
   <!-- Modal Backdrop & Dialog -->
   <div id="modal-backdrop" class="modal-backdrop" hidden>
-    <div id="modal-dialog" class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div id="modal-dialog" class="modal-dialog glass-surface" role="dialog" aria-modal="true" aria-labelledby="modal-title">
       <div class="modal-header">
         <h2 id="modal-title" class="modal-title"></h2>
-        <button type="button" class="icon-btn" id="modal-close-btn" aria-label="Close dialog">✕</button>
+        <button type="button" class="icon-btn" id="modal-close-btn" aria-label="Close dialog">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+            <path d="M18 6 6 18M6 6l12 12"></path>
+          </svg>
+        </button>
       </div>
       <div id="modal-body" class="modal-body"></div>
     </div>

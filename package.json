@@ -7,6 +7,6 @@
   "scripts": {
     "start": "node server.mjs",
     "test": "node --test tests/*.test.mjs",
-    "check": "node --check server.mjs src/dates.js src/parser.js src/sampleData.js src/store.js src/charts.js src/app.js && node --test tests/*.test.mjs"
+    "check": "node --check server.mjs src/dates.js src/parser.js src/sampleData.js src/streak.js src/feedback.js src/store.js src/charts.js src/app.js && node --test tests/*.test.mjs"
   }
 }

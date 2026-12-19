@@ -1,20 +1,24 @@
 import {
+  addDays,
   diffCalendarDays,
   getLastNDays,
   getMonthGrid,
+  parseLocalDateKey,
   toLocalDateKey,
   toMonthKey,
 } from './dates.js';
 import { createSampleData } from './sampleData.js';
 
+import { createDefaultStreakState, normalizeStreakState } from './streak.js';
+
 export const STORAGE_KEY = 'campus_pulse_state_v1';
 
 export const CATEGORIES = [
-  { id: 'academic', label: 'Assignments & Classes', shortLabel: 'Academic', color: '#3b5bdb' },
-  { id: 'exam', label: 'Exams & Quizzes', shortLabel: 'Exams', color: '#d9480f' },
-  { id: 'admin', label: 'Admin & Forms', shortLabel: 'Admin', color: '#0c8599' },
-  { id: 'club', label: 'Clubs & Events', shortLabel: 'Clubs', color: '#7048e8' },
-  { id: 'personal', label: 'Personal & Life', shortLabel: 'Personal', color: '#2b8a3e' },
+  { id: 'academic', label: 'Assignments & Classes', shortLabel: 'Academic', color: '#6C5CE7' },
+  { id: 'exam', label: 'Exams & Quizzes', shortLabel: 'Exams', color: '#FF5E7E' },
+  { id: 'admin', label: 'Admin & Forms', shortLabel: 'Admin', color: '#00B8D9' },
+  { id: 'club', label: 'Clubs & Events', shortLabel: 'Clubs', color: '#A855F7' },
+  { id: 'personal', label: 'Personal & Life', shortLabel: 'Personal', color: '#10B981' },
 ];
 
 export const PRIORITIES = [
@@ -55,6 +59,7 @@ export function createInitialState(referenceDate = new Date()) {
     version: 1,
     tasks,
     routines,
+    streak: createDefaultStreakState(todayKey),
     lastActiveDate: todayKey,
     sampleDismissed: false,
     preferences: {
@@ -62,6 +67,7 @@ export function createInitialState(referenceDate = new Date()) {
       pulseMonth: toMonthKey(referenceDate),
       includeSampleInCharts: true,
       pieScope: 'active', // 'active' | 'all'
+      heatmapMode: 'study', // 'study' | 'tasks'
       taskFilters: {
         search: '',
         category: 'all',
@@ -134,6 +140,7 @@ export function normalizeState(raw, referenceDate = new Date()) {
     version: 1,
     tasks,
     routines,
+    streak: normalizeStreakState(raw.streak, todayKey),
     lastActiveDate: todayKey,
     sampleDismissed: Boolean(raw.sampleDismissed),
     preferences: {
@@ -141,6 +148,7 @@ export function normalizeState(raw, referenceDate = new Date()) {
       pulseMonth: /^\d{4}-\d{2}$/.test(prefs.pulseMonth || '') ? prefs.pulseMonth : toMonthKey(referenceDate),
       includeSampleInCharts: prefs.includeSampleInCharts !== undefined ? Boolean(prefs.includeSampleInCharts) : true,
       pieScope: prefs.pieScope === 'all' ? 'all' : 'active',
+      heatmapMode: prefs.heatmapMode === 'tasks' ? 'tasks' : 'study',
       taskFilters: {
         search: typeof filters.search === 'string' ? filters.search : '',
         category: typeof filters.category === 'string' ? filters.category : 'all',
@@ -418,4 +426,138 @@ export function getCategoryBreakdown(tasks, { scope = 'active', includeSample = 
   }).filter((s) => s.count > 0);
 
   return { total, slices };
+}
+
+/**
+ * Compute Today's Overview & Remaining/Pending Tasks data.
+ * Completed-today tasks remain visible in Today's Action Plan rather than disappearing.
+ */
+export function getTodayOverviewStats(tasks, todayKey = toLocalDateKey()) {
+  const activeAll = sortTasks(
+    tasks.filter((t) => !t.completed),
+    'smart',
+    todayKey
+  );
+  const completedToday = tasks
+    .filter((t) => t.completed && t.completedDate === todayKey)
+    .sort((a, b) => (b.completedAt || '').localeCompare(a.completedAt || ''));
+
+  const totalActionCount = activeAll.length + completedToday.length;
+  const completedTodayCount = completedToday.length;
+  const pendingCount = activeAll.length;
+  const dailyPercent = totalActionCount > 0 ? Math.round((completedTodayCount / totalActionCount) * 100) : 0;
+
+  // Keep active tasks first (or preserve a calm mixed list: active priority tasks + completed today)
+  const actionPlanTasks = [...activeAll.slice(0, 6), ...completedToday];
+
+  return {
+    actionPlanTasks,
+    pendingTasks: activeAll,
+    completedToday,
+    totalActionCount,
+    completedTodayCount,
+    pendingCount,
+    dailyPercent,
+  };
+}
+
+/**
+ * Compute Mon-Sun Weekly Progress rows from real task data.
+ * weekOffset: 0 = current Mon-Sun week, -1 = previous week, etc.
+ */
+export function getWeeklyProgressRows(tasks, weekOffset = 0, todayKey = toLocalDateKey(), includeSample = true) {
+  const ref = parseLocalDateKey(todayKey) || new Date();
+  // Convert JS Sun=0..Sat=6 to Mon=0..Sun=6
+  const mondayShift = (ref.getDay() + 6) % 7;
+  const mondayKey = addDays(todayKey, -mondayShift + weekOffset * 7);
+  const days = [];
+  for (let i = 0; i < 7; i += 1) {
+    days.push(addDays(mondayKey, i));
+  }
+
+  const visible = tasks.filter((t) => includeSample || !t.isSample);
+  const rows = days.map((dateKey) => {
+    const dayTasks = visible.filter((t) => {
+      if (t.completed && t.completedDate === dateKey) return true;
+      if (t.dueDate === dateKey) return true;
+      return false;
+    });
+    const completed = dayTasks.filter((t) => t.completed).length;
+    const total = dayTasks.length;
+    const percent = total > 0 ? Math.round((completed / total) * 100) : 0;
+    return {
+      dateKey,
+      completed,
+      total,
+      percent,
+      isToday: dateKey === todayKey,
+    };
+  });
+
+  return {
+    startKey: days[0],
+    endKey: days[6],
+    rows,
+  };
+}
+
+/**
+ * Compute Monthly Progress summary & daily history table from real saved tasks.
+ */
+export function getMonthlyProgressSummary(tasks, monthKey = toMonthKey(), todayKey = toLocalDateKey(), includeSample = true) {
+  const visible = tasks.filter((t) => includeSample || !t.isSample);
+  const monthCompleted = visible.filter(
+    (t) => t.completed && (t.completedDate?.startsWith(monthKey) || t.dueDate?.startsWith(monthKey))
+  );
+  const totalCompleted = monthCompleted.length;
+  const totalPending = visible.filter((t) => !t.completed).length;
+
+  const grid = getMonthGrid(monthKey).filter((c) => c.inMonth);
+  const dailyHistory = [];
+  let bestDay = null;
+  let pctSum = 0;
+  let activeDays = 0;
+
+  for (const cell of grid) {
+    const dayTasks = visible.filter(
+      (t) => (t.completed && t.completedDate === cell.dateKey) || t.dueDate === cell.dateKey
+    );
+    if (dayTasks.length === 0) continue;
+
+    const completed = dayTasks.filter((t) => t.completed).length;
+    const total = dayTasks.length;
+    const percent = Math.round((completed / total) * 100);
+    pctSum += percent;
+    activeDays += 1;
+
+    const row = {
+      dateKey: cell.dateKey,
+      completed,
+      total,
+      percent,
+      isToday: cell.dateKey === todayKey,
+    };
+    dailyHistory.push(row);
+
+    if (
+      completed > 0 &&
+      (!bestDay || completed > bestDay.completed || (completed === bestDay.completed && percent > bestDay.percent))
+    ) {
+      bestDay = row;
+    }
+  }
+
+  const totalCombined = totalCompleted + totalPending;
+  const overallPercent = totalCombined > 0 ? Math.round((totalCompleted / totalCombined) * 100) : 0;
+  const avgDailyPercent = activeDays > 0 ? Math.round(pctSum / activeDays) : 0;
+
+  return {
+    totalCompleted,
+    totalPending,
+    totalCombined,
+    overallPercent,
+    avgDailyPercent,
+    bestDay,
+    dailyHistory: dailyHistory.sort((a, b) => b.dateKey.localeCompare(a.dateKey)),
+  };
 }

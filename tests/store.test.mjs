@@ -4,8 +4,11 @@ import {
   STORAGE_KEY,
   filterTasks,
   getCategoryBreakdown,
+  getMonthlyProgressSummary,
   getMonthlyPulseMap,
   getScheduleGroups,
+  getTodayOverviewStats,
+  getWeeklyProgressRows,
   getWeeklySeries,
   isRoutineDoneOnDate,
   loadState,
@@ -116,4 +119,33 @@ test('weekly series, pulse map, and category breakdown separate sample vs user t
   assert.equal(sched.overdue.length, 1);
   assert.equal(sched.dayGroups.length, 1);
   assert.equal(sched.unscheduled.length, 1);
+});
+
+test('today overview stats, weekly progress rows, and monthly progress summary compute accurately', () => {
+  const today = '2026-12-20';
+  const tasks = [
+    { id: 't1', title: 'Done today', category: 'academic', priority: 'high', dueDate: today, completed: true, completedDate: today, completedAt: '2026-12-20T10:00:00Z', isSample: false },
+    { id: 't2', title: 'Pending today', category: 'exam', priority: 'urgent', dueDate: today, completed: false, completedDate: null, isSample: false },
+    { id: 't3', title: 'Pending Friday', category: 'admin', priority: 'medium', dueDate: '2026-12-18', completed: false, completedDate: null, isSample: false },
+  ];
+
+  const todayStats = getTodayOverviewStats(tasks, today);
+  assert.equal(todayStats.completedTodayCount, 1);
+  assert.equal(todayStats.pendingCount, 2);
+  assert.equal(todayStats.totalActionCount, 3);
+  assert.equal(todayStats.dailyPercent, 33);
+  assert.ok(todayStats.actionPlanTasks.some((t) => t.id === 't1'));
+
+  const weekly = getWeeklyProgressRows(tasks, 0, today, true);
+  assert.equal(weekly.rows.length, 7);
+  const sun = weekly.rows.find((r) => r.dateKey === today);
+  assert.equal(sun.completed, 1);
+  assert.equal(sun.total, 2);
+  assert.equal(sun.percent, 50);
+
+  const monthly = getMonthlyProgressSummary(tasks, '2026-12', today, true);
+  assert.equal(monthly.totalCompleted, 1);
+  assert.equal(monthly.totalPending, 2);
+  assert.equal(monthly.bestDay.dateKey, today);
+  assert.equal(monthly.dailyHistory.length, 2);
 });

@@ -2,15 +2,18 @@ import {
   diffCalendarDays,
   formatHumanDate,
   formatMonthTitle,
+  formatShortDate,
   getGreeting,
   getLastNDays,
   getWeekdayShort,
+  pad2,
   shiftMonthKey,
   toLocalDateKey,
   toMonthKey,
 } from './dates.js';
 import { parsePastedText } from './parser.js';
 import { createSampleData } from './sampleData.js';
+import { isSoundEnabled, setSoundEnabled, triggerFeedback } from './feedback.js';
 import {
   CATEGORIES,
   PRIORITIES,
@@ -19,9 +22,12 @@ import {
   filterTasks,
   getCategoryBreakdown,
   getCategoryMeta,
+  getMonthlyProgressSummary,
   getMonthlyPulseMap,
   getPriorityMeta,
   getScheduleGroups,
+  getTodayOverviewStats,
+  getWeeklyProgressRows,
   getWeeklySeries,
   isRoutineDoneOnDate,
   isTaskOverdue,
@@ -30,7 +36,18 @@ import {
   sortTasks,
   toggleRoutineForDate,
 } from './store.js';
+import {
+  STREAK_MILESTONES,
+  computeStreakSummary,
+  getMonthlyStudyHeatmap,
+  getStreak7DayTracker,
+  reconcileStreakForToday,
+  recordStudyActivity,
+  updateStreakGoal,
+} from './streak.js';
 import { renderCategoryPieSvg, renderWeeklyChartSvg } from './charts.js';
+
+const THEME_STORAGE_KEY = 'campus_pulse_theme_v1';
 
 const SAMPLE_PASTE_TEXT = `- Submit CS 204 lab report by Friday at 5pm
 - Email advisor tomorrow about spring honors credit
@@ -56,15 +73,51 @@ function formatTime12h(hhmm) {
   return `${h12}:${mStr} ${suffix}`;
 }
 
+function formatCountdown(totalSeconds) {
+  const sec = Math.max(0, Math.floor(totalSeconds));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${pad2(m)}:${pad2(s)}`;
+}
+
+function getSystemTheme() {
+  if (typeof window !== 'undefined' && window.matchMedia) {
+    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+  return 'light';
+}
+
+function getSavedTheme() {
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === 'dark' || saved === 'light') return saved;
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 class CampusPulseApp {
   constructor() {
     this.state = loadState();
     this.scheduleShowCompleted = false;
     this.selectedPulseDate = toLocalDateKey();
+    this.weeklyProgressOffset = 0; // 0 = This week, -1 = Last week, -2 = 2 wks ago
     this.pasteDraftText = '';
     this.pasteSuggestions = [];
     this.lastFocusedElement = null;
     this.toastTimer = null;
+
+    // Completion & exit animation tracking
+    this.justCompletedIds = new Set();
+    this.pendingExitingIds = new Set();
+
+    // Study focus timer state
+    this.timerPresetMinutes = 30;
+    this.timerTotalSeconds = 30 * 60;
+    this.timerRemainingSeconds = 30 * 60;
+    this.timerRunning = false;
+    this.timerInterval = null;
 
     this.viewRoot = document.getElementById('view-root');
     this.sampleBannerSlot = document.getElementById('sample-banner-slot');
@@ -73,9 +126,19 @@ class CampusPulseApp {
     this.modalBody = document.getElementById('modal-body');
     this.modalCloseBtn = document.getElementById('modal-close-btn');
     this.toastRegion = document.getElementById('toast-region');
+    this.themeToggleBtn = document.getElementById('theme-toggle-btn');
+    this.soundToggleBtn = document.getElementById('sound-toggle-btn');
+    this.headerStreakBtn = document.getElementById('header-streak-btn');
+    this.headerStreakCount = document.getElementById('header-streak-count');
   }
 
   init() {
+    this.applyTheme(getSavedTheme() || getSystemTheme(), false);
+    this.syncSoundButton();
+    requestAnimationFrame(() => {
+      document.documentElement.classList.add('theme-ready');
+    });
+    this.bindThemeWatcher();
     this.bindGlobalEvents();
     this.startMidnightResetWatcher();
     this.render();
@@ -83,6 +146,75 @@ class CampusPulseApp {
 
   todayKey() {
     return toLocalDateKey();
+  }
+
+  syncSoundButton() {
+    if (!this.soundToggleBtn) return;
+    const enabled = isSoundEnabled();
+    this.soundToggleBtn.classList.toggle('is-muted', !enabled);
+    this.soundToggleBtn.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+    this.soundToggleBtn.setAttribute(
+      'aria-label',
+      enabled ? 'Mute soft tactile sounds' : 'Enable soft tactile sounds'
+    );
+  }
+
+  toggleSound() {
+    const next = !isSoundEnabled();
+    setSoundEnabled(next);
+    this.syncSoundButton();
+    if (next) triggerFeedback('toggle');
+    this.toast(next ? 'Soft tactile sounds enabled.' : 'Sound muted (haptics still active).');
+  }
+
+  pulseTactileElement(el) {
+    if (!el || typeof el.classList === 'undefined') return;
+    el.classList.remove('haptic-bump');
+    // Force reflow so rapid taps replay bump
+    void el.offsetWidth;
+    el.classList.add('haptic-bump');
+    setTimeout(() => el.classList.remove('haptic-bump'), 200);
+  }
+
+  applyTheme(theme, persist = true) {
+    const resolved = theme === 'dark' ? 'dark' : 'light';
+    const root = document.documentElement;
+    root.setAttribute('data-theme', resolved);
+    root.style.colorScheme = resolved;
+    root.style.backgroundColor = resolved === 'dark' ? '#000000' : '#f4f6fc';
+    if (this.themeToggleBtn) {
+      this.themeToggleBtn.setAttribute('aria-pressed', resolved === 'dark' ? 'true' : 'false');
+      this.themeToggleBtn.setAttribute(
+        'aria-label',
+        resolved === 'dark' ? 'Switch to light theme' : 'Switch to true black dark theme'
+      );
+    }
+    if (persist) {
+      try {
+        localStorage.setItem(THEME_STORAGE_KEY, resolved);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  toggleTheme() {
+    const current = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+    this.applyTheme(current === 'dark' ? 'light' : 'dark', true);
+    triggerFeedback('toggle');
+  }
+
+  bindThemeWatcher() {
+    if (!window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = (e) => {
+      if (!getSavedTheme()) {
+        this.applyTheme(e.matches ? 'dark' : 'light', false);
+      }
+    };
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', onChange);
+    }
   }
 
   commit(mutator) {
@@ -97,31 +229,136 @@ class CampusPulseApp {
     clearTimeout(this.toastTimer);
     this.toastTimer = setTimeout(() => {
       this.toastRegion.innerHTML = '';
-    }, 3200);
+    }, 3400);
   }
 
   startMidnightResetWatcher() {
     const checkDateRollover = () => {
       const current = this.todayKey();
-      if (current !== this.state.lastActiveDate) {
+      if (current !== this.state.lastActiveDate || current !== this.state.streak.lastCheckedDate) {
         this.state.lastActiveDate = current;
+        this.state.streak = reconcileStreakForToday(this.state.streak, current);
         this.selectedPulseDate = current;
         saveState(this.state);
         this.render();
-        this.toast('New local day started — daily routines reset for today.');
+        this.toast('New local day — routines and study streak updated.');
       }
     };
     setInterval(checkDateRollover, 30000);
     window.addEventListener('focus', checkDateRollover);
   }
 
+  /* ---------------- Focus Timer ---------------- */
+
+  setTimerPreset(minutes) {
+    this.pauseTimer();
+    this.timerPresetMinutes = minutes;
+    this.timerTotalSeconds = minutes * 60;
+    this.timerRemainingSeconds = minutes * 60;
+    this.render();
+  }
+
+  startTimer() {
+    if (this.timerRunning) return;
+    if (this.timerRemainingSeconds <= 0) {
+      this.timerRemainingSeconds = this.timerTotalSeconds;
+    }
+    this.timerRunning = true;
+    this.timerInterval = setInterval(() => {
+      this.timerRemainingSeconds -= 1;
+      if (this.timerRemainingSeconds <= 0) {
+        this.timerRemainingSeconds = 0;
+        this.pauseTimer();
+        this.logStudySession(this.timerPresetMinutes, 1, 'Timer complete!');
+        this.timerRemainingSeconds = this.timerTotalSeconds;
+        return;
+      }
+      const display = document.getElementById('focus-timer-display');
+      if (display) {
+        display.textContent = formatCountdown(this.timerRemainingSeconds);
+      }
+    }, 1000);
+    this.render();
+  }
+
+  pauseTimer() {
+    if (this.timerInterval) {
+      clearInterval(this.timerInterval);
+      this.timerInterval = null;
+    }
+    this.timerRunning = false;
+  }
+
+  resetTimer() {
+    this.pauseTimer();
+    this.timerRemainingSeconds = this.timerTotalSeconds;
+    this.render();
+  }
+
+  completeTimerEarly() {
+    const elapsedSec = this.timerTotalSeconds - this.timerRemainingSeconds;
+    const elapsedMin = Math.max(1, Math.round(elapsedSec / 60));
+    const loggedMinutes = elapsedSec >= 60 ? elapsedMin : this.timerPresetMinutes;
+    this.pauseTimer();
+    this.timerRemainingSeconds = this.timerTotalSeconds;
+    this.logStudySession(loggedMinutes, 1, `Logged ${loggedMinutes}m study session!`);
+  }
+
+  logStudySession(minutes, sessions = 1, customMsg = null) {
+    const today = this.todayKey();
+    const prevMilestone = this.state.streak.pendingMilestone;
+    this.commit((s) => {
+      s.streak = recordStudyActivity(s.streak, { minutes, sessions }, today);
+    });
+    const newMilestone = this.state.streak.pendingMilestone;
+    if (newMilestone && newMilestone !== prevMilestone) {
+      triggerFeedback('milestone');
+      this.toast(`Milestone unlocked: ${newMilestone}-day study streak!`);
+    } else {
+      triggerFeedback('complete');
+      this.toast(customMsg || `Logged ${minutes} min of study.`);
+    }
+  }
+
   bindGlobalEvents() {
+    // Tactile visual + soft sound on interactive touches
+    document.addEventListener('pointerdown', (e) => {
+      const btn = e.target.closest('button, .chip-btn, .nav-btn, .mobile-nav-btn, .stat-card');
+      if (btn && !btn.disabled) {
+        this.pulseTactileElement(btn);
+        // Avoid double sound when clicking action buttons that fire their own specialized feedback
+        if (
+          !btn.matches('[data-action="mark-pending-done"]') &&
+          !btn.matches('[data-action="delete-task"]') &&
+          !btn.matches('[data-action="delete-routine"]') &&
+          !btn.matches('[data-action="quick-study-log"]') &&
+          !btn.matches('[data-action="timer-complete"]') &&
+          btn.id !== 'theme-toggle-btn' &&
+          btn.id !== 'sound-toggle-btn'
+        ) {
+          triggerFeedback('tap');
+        }
+      }
+    });
+
     document.querySelectorAll('[data-nav]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const view = btn.getAttribute('data-nav');
         this.navigate(view);
       });
     });
+
+    if (this.themeToggleBtn) {
+      this.themeToggleBtn.addEventListener('click', () => this.toggleTheme());
+    }
+
+    if (this.soundToggleBtn) {
+      this.soundToggleBtn.addEventListener('click', () => this.toggleSound());
+    }
+
+    if (this.headerStreakBtn) {
+      this.headerStreakBtn.addEventListener('click', () => this.navigate('progress'));
+    }
 
     document.getElementById('open-add-task-btn').addEventListener('click', () => {
       this.openTaskModal();
@@ -141,7 +378,6 @@ class CampusPulseApp {
       }
     });
 
-    // Delegated clicks inside main view
     this.sampleBannerSlot.addEventListener('click', (e) => {
       if (e.target.closest('[data-action="clear-samples"]')) {
         this.clearSampleData();
@@ -165,6 +401,7 @@ class CampusPulseApp {
   }
 
   clearSampleData() {
+    triggerFeedback('delete');
     this.commit((s) => {
       s.tasks = s.tasks.filter((t) => !t.isSample);
       s.routines = s.routines.filter((r) => !r.isSample);
@@ -174,6 +411,7 @@ class CampusPulseApp {
   }
 
   restoreSampleData() {
+    triggerFeedback('toggle');
     const { tasks, routines } = createSampleData(this.todayKey());
     this.commit((s) => {
       const existingTaskIds = new Set(s.tasks.map((t) => t.id));
@@ -189,25 +427,55 @@ class CampusPulseApp {
     this.toast('Sample campus week restored.');
   }
 
-  toggleTaskComplete(taskId) {
+  toggleTaskComplete(taskId, { fromPendingCard = false } = {}) {
     const today = this.todayKey();
-    let nowDone = false;
-    this.commit((s) => {
-      s.tasks = s.tasks.map((t) => {
-        if (t.id !== taskId) return t;
-        nowDone = !t.completed;
-        return {
-          ...t,
-          completed: nowDone,
-          completedDate: nowDone ? today : null,
-          completedAt: nowDone ? new Date().toISOString() : null,
-        };
+    const targetTask = this.state.tasks.find((t) => t.id === taskId);
+    if (!targetTask) return;
+    const willComplete = !targetTask.completed;
+
+    if (willComplete) {
+      triggerFeedback('complete');
+      this.justCompletedIds.add(taskId);
+      setTimeout(() => {
+        if (this.justCompletedIds.delete(taskId) && this.state.preferences.activeView === 'tasks') {
+          this.render();
+        }
+      }, 1250);
+    } else {
+      triggerFeedback('uncomplete');
+      this.justCompletedIds.delete(taskId);
+    }
+
+    const applyUpdate = () => {
+      this.commit((s) => {
+        s.tasks = s.tasks.map((t) => {
+          if (t.id !== taskId) return t;
+          return {
+            ...t,
+            completed: willComplete,
+            completedDate: willComplete ? today : null,
+            completedAt: willComplete ? new Date().toISOString() : null,
+          };
+        });
       });
-    });
-    this.toast(nowDone ? 'Task completed! Progress updated.' : 'Task marked active.');
+      this.toast(willComplete ? 'Task completed! Progress updated.' : 'Task marked pending.');
+    };
+
+    if (fromPendingCard && willComplete) {
+      this.pendingExitingIds.add(taskId);
+      const itemEl = this.viewRoot.querySelector(`[data-pending-item="${CSS.escape(taskId)}"]`);
+      if (itemEl) itemEl.classList.add('is-exiting');
+      setTimeout(() => {
+        this.pendingExitingIds.delete(taskId);
+        applyUpdate();
+      }, 240);
+    } else {
+      applyUpdate();
+    }
   }
 
   deleteTask(taskId) {
+    triggerFeedback('delete');
     this.commit((s) => {
       s.tasks = s.tasks.filter((t) => t.id !== taskId);
     });
@@ -221,6 +489,9 @@ class CampusPulseApp {
     const id = actionEl.getAttribute('data-id');
 
     switch (action) {
+      case 'mark-pending-done':
+        if (id) this.toggleTaskComplete(id, { fromPendingCard: true });
+        break;
       case 'goto-tasks-filter': {
         const status = actionEl.getAttribute('data-status') || 'active';
         this.navigate('tasks', { status });
@@ -272,6 +543,7 @@ class CampusPulseApp {
         break;
       }
       case 'delete-routine':
+        triggerFeedback('delete');
         this.commit((s) => {
           s.routines = s.routines.filter((r) => r.id !== id);
         });
@@ -304,6 +576,51 @@ class CampusPulseApp {
         });
         break;
       }
+      case 'heatmap-mode': {
+        const mode = actionEl.getAttribute('data-mode');
+        this.commit((s) => {
+          s.preferences.heatmapMode = mode === 'tasks' ? 'tasks' : 'study';
+        });
+        break;
+      }
+      case 'weekly-prog-offset': {
+        this.weeklyProgressOffset = Number(actionEl.getAttribute('data-offset')) || 0;
+        this.render();
+        break;
+      }
+      case 'timer-preset': {
+        const mins = Number(actionEl.getAttribute('data-minutes')) || 25;
+        this.setTimerPreset(mins);
+        break;
+      }
+      case 'timer-toggle':
+        if (this.timerRunning) {
+          this.pauseTimer();
+          this.render();
+        } else {
+          this.startTimer();
+        }
+        break;
+      case 'timer-reset':
+        this.resetTimer();
+        break;
+      case 'timer-complete':
+        this.completeTimerEarly();
+        break;
+      case 'quick-study-log': {
+        const mins = Number(actionEl.getAttribute('data-minutes')) || 15;
+        const sessions = Number(actionEl.getAttribute('data-sessions')) || 1;
+        this.logStudySession(mins, sessions);
+        break;
+      }
+      case 'open-goal-modal':
+        this.openGoalModal();
+        break;
+      case 'dismiss-milestone':
+        this.commit((s) => {
+          s.streak.pendingMilestone = null;
+        });
+        break;
       default:
         break;
     }
@@ -318,12 +635,18 @@ class CampusPulseApp {
     if (target.matches('[data-toggle-routine]')) {
       const id = target.getAttribute('data-toggle-routine');
       const today = this.todayKey();
+      const wasDone = isRoutineDoneOnDate(
+        this.state.routines.find((r) => r.id === id),
+        today
+      );
+      triggerFeedback(wasDone ? 'uncomplete' : 'complete');
       this.commit((s) => {
         s.routines = toggleRoutineForDate(s.routines, id, today);
       });
       return;
     }
     if (target.matches('[data-filter-field]')) {
+      triggerFeedback('toggle');
       const field = target.getAttribute('data-filter-field');
       this.commit((s) => {
         s.preferences.taskFilters[field] = target.value;
@@ -331,11 +654,13 @@ class CampusPulseApp {
       return;
     }
     if (target.id === 'schedule-show-completed') {
+      triggerFeedback('toggle');
       this.scheduleShowCompleted = target.checked;
       this.render();
       return;
     }
     if (target.id === 'toggle-sample-charts') {
+      triggerFeedback('toggle');
       this.commit((s) => {
         s.preferences.includeSampleInCharts = target.checked;
       });
@@ -382,6 +707,7 @@ class CampusPulseApp {
         priorityIsEstimate: false,
         createdAt: new Date().toISOString(),
       };
+      triggerFeedback('complete');
       this.commit((s) => {
         s.tasks.unshift(newTask);
       });
@@ -413,6 +739,64 @@ class CampusPulseApp {
     if (this.lastFocusedElement && typeof this.lastFocusedElement.focus === 'function') {
       this.lastFocusedElement.focus();
     }
+  }
+
+  openGoalModal() {
+    const s = this.state.streak;
+    const html = `
+      <form id="goal-modal-form" class="stack-md">
+        <div class="notice-box">
+          A day counts toward your study streak when you hit your minimum daily goal.
+          Your weekly <strong>Streak Freeze</strong> (1/week) automatically protects your streak if you miss one day.
+        </div>
+
+        <div class="form-grid form-grid-2">
+          <div class="field">
+            <label class="field-label" for="goal-minutes-input">Daily study goal (minutes)</label>
+            <input class="input" id="goal-minutes-input" name="dailyGoalMinutes" type="number" min="5" max="600" step="5" required value="${s.dailyGoalMinutes}" />
+          </div>
+          <div class="field">
+            <label class="field-label" for="goal-sessions-input">Daily session goal</label>
+            <input class="input" id="goal-sessions-input" name="dailyGoalSessions" type="number" min="1" max="20" required value="${s.dailyGoalSessions}" />
+          </div>
+        </div>
+
+        <div class="field">
+          <label class="field-label" for="goal-mode-select">When does a day count?</label>
+          <select class="select" id="goal-mode-select" name="goalMode">
+            <option value="either" ${s.goalMode === 'either' ? 'selected' : ''}>Reach minutes OR complete sessions (default)</option>
+            <option value="minutes" ${s.goalMode === 'minutes' ? 'selected' : ''}>Reach study minutes target</option>
+            <option value="sessions" ${s.goalMode === 'sessions' ? 'selected' : ''}>Complete session target</option>
+          </select>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" id="cancel-goal-modal">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save goal</button>
+        </div>
+      </form>
+    `;
+
+    this.openModal('Edit daily study goal', html);
+    this.modalBody.querySelector('#cancel-goal-modal').addEventListener('click', () => this.closeModal());
+    this.modalBody.querySelector('#goal-modal-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      triggerFeedback('complete');
+      this.commit((st) => {
+        st.streak = updateStreakGoal(
+          st.streak,
+          {
+            dailyGoalMinutes: fd.get('dailyGoalMinutes'),
+            dailyGoalSessions: fd.get('dailyGoalSessions'),
+            goalMode: fd.get('goalMode'),
+          },
+          this.todayKey()
+        );
+      });
+      this.closeModal();
+      this.toast('Daily study goal updated.');
+    });
   }
 
   openTaskModal(existingTask = null) {
@@ -494,6 +878,7 @@ class CampusPulseApp {
       const priority = String(fd.get('priority') || 'medium');
       const notes = String(fd.get('notes') || '').trim();
 
+      triggerFeedback('complete');
       if (isEdit) {
         this.commit((s) => {
           s.tasks = s.tasks.map((item) =>
@@ -506,7 +891,7 @@ class CampusPulseApp {
                   dueDate,
                   dueTime,
                   notes,
-                  isSample: false, // Edited by student -> now student's own task
+                  isSample: false,
                   dateIsEstimate: false,
                   priorityIsEstimate: false,
                 }
@@ -581,6 +966,7 @@ class CampusPulseApp {
       const category = String(fd.get('category') || 'study');
       const timeHint = String(fd.get('timeHint') || 'Anytime');
 
+      triggerFeedback('complete');
       if (isEdit) {
         this.commit((s) => {
           s.routines = s.routines.map((item) =>
@@ -642,7 +1028,7 @@ class CampusPulseApp {
               ? `
             <div class="stack-sm">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-                <strong>Found ${this.pasteSuggestions.length} item${this.pasteSuggestions.length === 1 ? '' : 's'} — review & edit before adding</strong>
+                <strong>Found ${this.pasteSuggestions.length} item${this.pasteSuggestions.length === 1 ? '' : 's'} — review &amp; edit before adding</strong>
                 <span class="muted">${includedCount} selected</span>
               </div>
               ${this.pasteSuggestions
@@ -650,7 +1036,9 @@ class CampusPulseApp {
                   (sug, idx) => `
                 <div class="suggestion-card ${sug.included ? '' : 'is-excluded'}" data-sug-idx="${idx}">
                   <div class="suggestion-top">
-                    <input type="checkbox" class="task-check" aria-label="Include suggestion ${idx + 1}" data-sug-include="${idx}" ${sug.included ? 'checked' : ''} />
+                    <span class="task-check-wrap">
+                      <input type="checkbox" class="task-check" aria-label="Include suggestion ${idx + 1}" data-sug-include="${idx}" ${sug.included ? 'checked' : ''} />
+                    </span>
                     <input type="text" class="input" aria-label="Task title for suggestion ${idx + 1}" data-sug-field="title" data-idx="${idx}" value="${escapeHtml(sug.title)}" />
                     <button type="button" class="icon-btn" aria-label="Remove suggestion ${idx + 1}" data-sug-remove="${idx}">✕</button>
                   </div>
@@ -718,7 +1106,6 @@ class CampusPulseApp {
       this.modalTitle.textContent = 'Paste announcements & turn into tasks';
       this.modalBody.innerHTML = html;
 
-      // Wire paste modal events
       const textarea = this.modalBody.querySelector('#paste-raw-textarea');
       textarea.addEventListener('input', () => {
         this.pasteDraftText = textarea.value;
@@ -750,6 +1137,7 @@ class CampusPulseApp {
 
       this.modalBody.querySelectorAll('[data-sug-include]').forEach((cb) => {
         cb.addEventListener('change', () => {
+          triggerFeedback('toggle');
           const idx = Number(cb.getAttribute('data-sug-include'));
           this.pasteSuggestions[idx].included = cb.checked;
           renderModalContent();
@@ -796,6 +1184,7 @@ class CampusPulseApp {
 
       this.modalBody.querySelectorAll('[data-sug-remove]').forEach((btn) => {
         btn.addEventListener('click', () => {
+          triggerFeedback('delete');
           const idx = Number(btn.getAttribute('data-sug-remove'));
           this.pasteSuggestions.splice(idx, 1);
           renderModalContent();
@@ -827,6 +1216,7 @@ class CampusPulseApp {
           createdAt: nowIso,
         }));
 
+        triggerFeedback('complete');
         this.commit((st) => {
           st.tasks = [...newTasks, ...st.tasks];
         });
@@ -847,6 +1237,9 @@ class CampusPulseApp {
   /* ---------------- Renderers ---------------- */
 
   render() {
+    const today = this.todayKey();
+    const streakSummary = computeStreakSummary(this.state.streak, today);
+
     const activeView = this.state.preferences.activeView;
     document.querySelectorAll('[data-nav]').forEach((btn) => {
       if (btn.getAttribute('data-nav') === activeView) {
@@ -855,6 +1248,19 @@ class CampusPulseApp {
         btn.removeAttribute('aria-current');
       }
     });
+
+    if (this.headerStreakBtn && this.headerStreakCount) {
+      this.headerStreakCount.textContent = `${streakSummary.currentStreak}d`;
+      this.headerStreakBtn.classList.toggle('is-lit', streakSummary.currentStreak > 0);
+      this.headerStreakBtn.setAttribute(
+        'aria-label',
+        `Study streak: ${streakSummary.currentStreak} ${streakSummary.currentStreak === 1 ? 'day' : 'days'}. Open progress`
+      );
+      const flameWrap = this.headerStreakBtn.querySelector('.streak-flame-wrap');
+      if (flameWrap) {
+        flameWrap.classList.toggle('pulse-halo', streakSummary.currentStreak > 0);
+      }
+    }
 
     this.renderSampleBanner();
 
@@ -866,14 +1272,14 @@ class CampusPulseApp {
         this.viewRoot.innerHTML = this.renderScheduleView();
         break;
       case 'progress':
-        this.viewRoot.innerHTML = this.renderProgressView();
+        this.viewRoot.innerHTML = this.renderProgressView(streakSummary);
         break;
       case 'routines':
         this.viewRoot.innerHTML = this.renderRoutinesView();
         break;
       case 'overview':
       default:
-        this.viewRoot.innerHTML = this.renderOverviewView();
+        this.viewRoot.innerHTML = this.renderOverviewView(streakSummary);
         break;
     }
   }
@@ -886,7 +1292,7 @@ class CampusPulseApp {
       return;
     }
     this.sampleBannerSlot.innerHTML = `
-      <div class="sample-banner" role="region" aria-label="Sample data notice">
+      <div class="sample-banner glass-surface" role="region" aria-label="Sample data notice">
         <p class="sample-banner-text">
           <strong>Sample campus items loaded:</strong> Items tagged <span class="badge badge-sample">Sample</span> help you explore Campus Pulse. Edit them to make them yours, or clear them anytime.
         </p>
@@ -895,12 +1301,172 @@ class CampusPulseApp {
     `;
   }
 
-  renderTaskRow(task, { compact = false } = {}) {
+  renderGoalRingSvg(streakSummary) {
+    const r = 30;
+    const circ = 2 * Math.PI * r;
+    const offset = circ * (1 - streakSummary.progressRatio);
+    return `
+      <svg class="goal-ring-svg" viewBox="0 0 78 78" role="img" aria-label="Today's study goal progress: ${streakSummary.progressPercent}%">
+        <defs>
+          <linearGradient id="cpGoalGrad" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#6C5CE7" />
+            <stop offset="100%" stop-color="#00D4FF" />
+          </linearGradient>
+        </defs>
+        <circle cx="39" cy="39" r="${r}" fill="none" stroke-width="7" class="goal-ring-track" />
+        <circle
+          cx="39"
+          cy="39"
+          r="${r}"
+          fill="none"
+          stroke-width="7"
+          stroke-linecap="round"
+          stroke-dasharray="${circ.toFixed(2)}"
+          stroke-dashoffset="${offset.toFixed(2)}"
+          transform="rotate(-90 39 39)"
+          class="goal-ring-fill"
+        />
+        <text x="39" y="44" text-anchor="middle" class="goal-ring-pct">${streakSummary.progressPercent}%</text>
+      </svg>
+    `;
+  }
+
+  renderStreakCard(streakSummary) {
+    const today = this.todayKey();
+    const s = this.state.streak;
+    const weekDays = getStreak7DayTracker(s, today);
+    const ringActive = streakSummary.currentStreak > 0 || streakSummary.goalMetToday;
+
+    return `
+      <section class="card" aria-labelledby="streak-card-heading">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title" id="streak-card-heading">Study streak &amp; daily goal</h2>
+            <p class="card-subtitle">
+              Goal: ${s.dailyGoalMinutes} min or ${s.dailyGoalSessions} session${s.dailyGoalSessions === 1 ? '' : 's'} per day
+            </p>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="open-goal-modal">Edit goal</button>
+        </div>
+
+        <div class="streak-hero">
+          <div class="streak-flame-ring ${ringActive ? 'pulse-halo' : ''}" aria-label="Current streak: ${streakSummary.currentStreak} days">
+            <svg class="icon-flame" viewBox="0 0 24 24" width="26" height="26" fill="none" aria-hidden="true">
+              <path d="M12 2.5c.4 3.1-1.7 5-3 6.7-1.4 1.8-2.2 3.4-2.2 5.4A5.2 5.2 0 0 0 12 19.8a5.2 5.2 0 0 0 5.2-5.2c0-2.6-1.4-4.7-3.1-6.5-.4 1.3-1.2 2.1-2.1 2.4.5-2.1.4-5.2 0-8Z" fill="currentColor" />
+            </svg>
+            <span class="streak-flame-num">${streakSummary.currentStreak}d</span>
+          </div>
+
+          <div class="streak-kpis">
+            <div class="streak-kpi-box">
+              <span class="streak-kpi-val">${streakSummary.currentStreak}</span>
+              <span class="streak-kpi-lbl">Current streak</span>
+            </div>
+            <div class="streak-kpi-box">
+              <span class="streak-kpi-val">${streakSummary.longestStreak}</span>
+              <span class="streak-kpi-lbl">Longest streak</span>
+            </div>
+            <div class="streak-kpi-box">
+              <span class="streak-kpi-val">${streakSummary.freezesRemaining}/1</span>
+              <span class="streak-kpi-lbl">Weekly freeze</span>
+            </div>
+          </div>
+
+          <div class="goal-ring-wrap">
+            ${this.renderGoalRingSvg(streakSummary)}
+            <div style="font-size:0.82rem;">
+              <div style="font-weight:700;">Today: ${streakSummary.minutesToday}m · ${streakSummary.sessionsToday} ses</div>
+              <div class="muted">${streakSummary.goalMetToday ? 'Goal reached today!' : `Need ${Math.max(0, s.dailyGoalMinutes - streakSummary.minutesToday)}m or ${Math.max(0, s.dailyGoalSessions - streakSummary.sessionsToday)} ses`}</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="week-tracker-row" role="list" aria-label="7-day study streak tracker">
+          ${weekDays
+            .map((d) => {
+              const cls = d.qualified ? 'is-qualified' : d.frozen ? 'is-frozen' : '';
+              const statusIcon = d.qualified ? '✓' : d.frozen ? '❄' : '·';
+              const label = `${formatHumanDate(d.dateKey, today)}: ${d.minutes} minutes, ${d.qualified ? 'goal met' : d.frozen ? 'freeze used' : 'not met'}`;
+              return `
+                <div class="week-day-pill ${cls} ${d.isToday ? 'is-today' : ''}" role="listitem" title="${escapeHtml(label)}" aria-label="${escapeHtml(label)}">
+                  <span>${escapeHtml(getWeekdayShort(d.dateKey))}</span>
+                  <span class="week-day-status">${statusIcon}</span>
+                  <span class="muted" style="font-size:0.68rem;">${d.minutes}m</span>
+                </div>
+              `;
+            })
+            .join('')}
+        </div>
+
+        <div class="milestone-strip" aria-label="Study streak milestones">
+          ${STREAK_MILESTONES.map((m) => {
+            const unlocked = streakSummary.unlockedMilestones.some((u) => u.days === m.days);
+            return `<span class="milestone-chip ${unlocked ? 'is-unlocked' : ''}">${unlocked ? '★' : '○'} ${m.days}d ${escapeHtml(m.badge)}</span>`;
+          }).join('')}
+        </div>
+      </section>
+    `;
+  }
+
+  renderFocusTimerCard() {
+    const presets = [15, 25, 30, 45];
+    return `
+      <section class="card" aria-labelledby="focus-timer-heading">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title" id="focus-timer-heading">Focus study timer</h2>
+            <p class="card-subtitle">Complete a session or quick-log study time</p>
+          </div>
+        </div>
+
+        <div class="timer-body">
+          <div class="timer-ring-shell pulse-halo ${this.timerRunning ? 'is-timer-running' : ''}">
+            <span class="timer-display" id="focus-timer-display">${formatCountdown(this.timerRemainingSeconds)}</span>
+            <span class="timer-sub">${this.timerRunning ? 'Focus active' : `${this.timerPresetMinutes}m session`}</span>
+          </div>
+
+          <div class="timer-presets" role="group" aria-label="Timer duration presets">
+            ${presets
+              .map(
+                (m) => `
+              <button
+                type="button"
+                class="chip-btn"
+                data-action="timer-preset"
+                data-minutes="${m}"
+                aria-pressed="${this.timerPresetMinutes === m}"
+              >${m}m</button>
+            `
+              )
+              .join('')}
+          </div>
+
+          <div class="timer-controls">
+            <button type="button" class="btn btn-primary btn-sm" data-action="timer-toggle">
+              ${this.timerRunning ? 'Pause' : 'Start focus'}
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" data-action="timer-complete">
+              Finish &amp; log
+            </button>
+            <button type="button" class="btn btn-ghost btn-sm" data-action="timer-reset">Reset</button>
+          </div>
+
+          <div class="quick-log-row" aria-label="Quick log study time">
+            <button type="button" class="btn btn-secondary btn-sm" data-action="quick-study-log" data-minutes="15" data-sessions="1">+15m study</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-action="quick-study-log" data-minutes="30" data-sessions="1">+30m (goal)</button>
+          </div>
+        </div>
+      </section>
+    `;
+  }
+
+  renderTaskRow(task, { compact = false, showStatusBadge = false } = {}) {
     const today = this.todayKey();
     const cat = getCategoryMeta(task.category);
     const pri = getPriorityMeta(task.priority);
     const overdue = isTaskOverdue(task, today);
     const isToday = !task.completed && task.dueDate === today;
+    const justCompleted = this.justCompletedIds.has(task.id);
 
     let dueBadge = '';
     if (task.dueDate) {
@@ -916,22 +1482,31 @@ class CampusPulseApp {
       dueBadge = `<span class="badge badge-neutral">No deadline</span>`;
     }
 
+    const statusBadge = showStatusBadge
+      ? task.completed
+        ? '<span class="badge badge-status-completed">Completed</span>'
+        : '<span class="badge badge-status-pending">Pending</span>'
+      : '';
+
     return `
-      <li class="task-row ${overdue ? 'is-overdue' : ''} ${task.completed ? 'is-completed' : ''}">
-        <input
-          type="checkbox"
-          class="task-check"
-          data-toggle-task="${escapeHtml(task.id)}"
-          aria-label="Mark ${escapeHtml(task.title)} as ${task.completed ? 'active' : 'completed'}"
-          ${task.completed ? 'checked' : ''}
-        />
+      <li class="task-row ${overdue ? 'is-overdue' : ''} ${task.completed ? 'is-completed' : ''} ${justCompleted ? 'is-just-completed' : ''}">
+        <span class="task-check-wrap">
+          <input
+            type="checkbox"
+            class="task-check"
+            data-toggle-task="${escapeHtml(task.id)}"
+            aria-label="Mark ${escapeHtml(task.title)} as ${task.completed ? 'pending' : 'completed'}"
+            ${task.completed ? 'checked' : ''}
+          />
+        </span>
         <div class="task-body">
           <div class="task-title-line">
             <span class="task-title">${escapeHtml(task.title)}</span>
             ${task.isSample ? '<span class="badge badge-sample">Sample</span>' : ''}
           </div>
           <div class="task-meta">
-            <span class="badge" style="background:${cat.color}18;color:${cat.color};border-color:${cat.color}40;">${escapeHtml(cat.shortLabel)}</span>
+            <span class="badge badge-cat-${escapeHtml(cat.id)}">${escapeHtml(cat.shortLabel)}</span>
+            ${statusBadge}
             <span class="badge badge-priority-${pri.id}">${escapeHtml(pri.label)}</span>
             ${dueBadge}
             ${task.dateIsEstimate ? '<span class="badge badge-estimate" title="Relative date was estimated by the local parser">Est. date</span>' : ''}
@@ -944,6 +1519,183 @@ class CampusPulseApp {
           <button type="button" class="btn btn-danger-ghost btn-sm" data-action="delete-task" data-id="${escapeHtml(task.id)}" aria-label="Delete ${escapeHtml(task.title)}">Delete</button>
         </div>
       </li>
+    `;
+  }
+
+  renderPendingTasksWindow(pendingTasks) {
+    return `
+      <section class="card" aria-labelledby="pending-window-heading">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title" id="pending-window-heading">Pending Tasks</h2>
+            <p class="card-subtitle">Incomplete tasks left to finish</p>
+          </div>
+          <span class="badge badge-status-pending">${pendingTasks.length} left</span>
+        </div>
+        ${
+          pendingTasks.length > 0
+            ? `
+          <div class="pending-list">
+            ${pendingTasks
+              .slice(0, 6)
+              .map((t) => {
+                const cat = getCategoryMeta(t.category);
+                const dateLabel = t.dueDate
+                  ? `${formatHumanDate(t.dueDate, this.todayKey())}${t.dueTime ? ` · ${formatTime12h(t.dueTime)}` : ''}`
+                  : 'No deadline set';
+                return `
+                  <div class="pending-item ${this.pendingExitingIds.has(t.id) ? 'is-exiting' : ''}" data-pending-item="${escapeHtml(t.id)}">
+                    <div class="pending-item-info">
+                      <div class="pending-item-title">${escapeHtml(t.title)}</div>
+                      <div class="pending-item-sub">${escapeHtml(cat.shortLabel)} · ${escapeHtml(dateLabel)}</div>
+                    </div>
+                    <button
+                      type="button"
+                      class="mark-done-btn"
+                      data-action="mark-pending-done"
+                      data-id="${escapeHtml(t.id)}"
+                      aria-label="Mark ${escapeHtml(t.title)} done"
+                    >Mark Done</button>
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>
+          ${
+            pendingTasks.length > 6
+              ? `<div style="margin-top:10px;text-align:right;"><button type="button" class="btn btn-ghost btn-sm" data-action="goto-tasks-filter" data-status="active">View all ${pendingTasks.length} pending →</button></div>`
+              : ''
+          }
+        `
+            : `
+          <div class="empty-state" style="padding:20px 14px;">
+            <h3 class="empty-state-title">All caught up!</h3>
+            <p style="margin-bottom:0;">No pending tasks left right now.</p>
+          </div>
+        `
+        }
+      </section>
+    `;
+  }
+
+  renderWeeklyAndMonthlyProgressWindows() {
+    const today = this.todayKey();
+    const { includeSampleInCharts, pulseMonth } = this.state.preferences;
+    const weekly = getWeeklyProgressRows(this.state.tasks, this.weeklyProgressOffset, today, includeSampleInCharts);
+    const monthly = getMonthlyProgressSummary(this.state.tasks, pulseMonth, today, includeSampleInCharts);
+
+    return `
+      <div class="grid-2 grid-2-equal" style="margin-bottom:16px;">
+        <!-- Weekly Progress Window -->
+        <section class="card" aria-labelledby="weekly-window-heading">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title" id="weekly-window-heading">Weekly Progress</h2>
+              <p class="card-subtitle">${escapeHtml(formatShortDate(weekly.startKey))} – ${escapeHtml(formatShortDate(weekly.endKey))} (Mon–Sun)</p>
+            </div>
+            <div style="display:inline-flex;gap:4px;flex-wrap:wrap;" role="group" aria-label="Select week">
+              <button type="button" class="chip-btn" data-action="weekly-prog-offset" data-offset="0" aria-pressed="${this.weeklyProgressOffset === 0}">This wk</button>
+              <button type="button" class="chip-btn" data-action="weekly-prog-offset" data-offset="-1" aria-pressed="${this.weeklyProgressOffset === -1}">Last wk</button>
+              <button type="button" class="chip-btn" data-action="weekly-prog-offset" data-offset="-2" aria-pressed="${this.weeklyProgressOffset === -2}">2w ago</button>
+            </div>
+          </div>
+
+          <div class="weekly-prog-list">
+            ${weekly.rows
+              .map(
+                (row) => `
+              <div class="weekly-prog-row ${row.isToday ? 'is-today' : ''}">
+                <div class="weekly-prog-top">
+                  <strong>${escapeHtml(getWeekdayShort(row.dateKey))}, ${escapeHtml(formatShortDate(row.dateKey))}${row.isToday ? ' (Today)' : ''}</strong>
+                  <span class="muted">${row.total > 0 ? `${row.completed}/${row.total} tasks · ${row.percent}%` : 'No tasks scheduled'}</span>
+                </div>
+                <div class="weekly-prog-track" role="progressbar" aria-valuenow="${row.percent}" aria-valuemin="0" aria-valuemax="100" aria-label="${escapeHtml(formatShortDate(row.dateKey))} completion ${row.percent}%">
+                  <div class="weekly-prog-fill" style="width:${row.percent}%"></div>
+                </div>
+              </div>
+            `
+              )
+              .join('')}
+          </div>
+        </section>
+
+        <!-- Monthly Progress Window -->
+        <section class="card" aria-labelledby="monthly-window-heading">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title" id="monthly-window-heading">Monthly Progress</h2>
+              <p class="card-subtitle">Saved task activity in ${escapeHtml(formatMonthTitle(pulseMonth))}</p>
+            </div>
+          </div>
+
+          <div class="monthly-mini-grid">
+            <div class="monthly-mini-tile is-success">
+              <span class="stat-label">Total Completed</span>
+              <span class="monthly-mini-val" style="color:var(--success);">${monthly.totalCompleted}</span>
+            </div>
+            <div class="monthly-mini-tile is-warn">
+              <span class="stat-label">Total Pending</span>
+              <span class="monthly-mini-val" style="color:var(--warn);">${monthly.totalPending}</span>
+            </div>
+            <div class="monthly-mini-tile">
+              <span class="stat-label">Avg. Daily Completion</span>
+              <span class="monthly-mini-val" style="color:var(--accent-ink);">${monthly.avgDailyPercent}%</span>
+            </div>
+            <div class="monthly-mini-tile is-indigo">
+              <span class="stat-label">Best Productive Day</span>
+              <span class="monthly-mini-val" style="font-size:1rem;">
+                ${
+                  monthly.bestDay
+                    ? `${escapeHtml(getWeekdayShort(monthly.bestDay.dateKey))}, ${escapeHtml(formatShortDate(monthly.bestDay.dateKey))} (${monthly.bestDay.percent}%)`
+                    : 'No tasks done yet'
+                }
+              </span>
+            </div>
+          </div>
+
+          <div class="daily-progress-wrap" style="margin-top:0;">
+            <div class="daily-progress-head">
+              <strong>Overall Completion (${escapeHtml(formatMonthTitle(pulseMonth))})</strong>
+              <span class="muted">${monthly.totalCompleted} / ${monthly.totalCombined} tasks (${monthly.overallPercent}%)</span>
+            </div>
+            <div class="daily-progress-track">
+              <div class="daily-progress-fill" style="width:${monthly.overallPercent}%"></div>
+            </div>
+          </div>
+
+          ${
+            monthly.dailyHistory.length > 0
+              ? `
+            <div class="history-table-wrap">
+              <table class="history-table" aria-label="Daily task history">
+                <thead>
+                  <tr>
+                    <th>Date</th>
+                    <th>Completed</th>
+                    <th>Productivity</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${monthly.dailyHistory
+                    .slice(0, 6)
+                    .map(
+                      (row) => `
+                    <tr class="${row.isToday ? 'is-today-row' : ''}">
+                      <td>${escapeHtml(getWeekdayShort(row.dateKey))}, ${escapeHtml(formatShortDate(row.dateKey))}${row.isToday ? ' · Today' : ''}</td>
+                      <td>${row.completed} / ${row.total}</td>
+                      <td>${row.percent}%</td>
+                    </tr>
+                  `
+                    )
+                    .join('')}
+                </tbody>
+              </table>
+            </div>
+          `
+              : `<p class="muted" style="margin:12px 0 0;">Complete or schedule tasks in this month to populate your daily history.</p>`
+          }
+        </section>
+      </div>
     `;
   }
 
@@ -968,153 +1720,213 @@ class CampusPulseApp {
   }
 
   /* -------- 1. Overview -------- */
-  renderOverviewView() {
+  renderOverviewView(streakSummary) {
     const today = this.todayKey();
-    const activeTasks = sortTasks(
-      this.state.tasks.filter((t) => !t.completed),
-      'smart',
-      today
-    );
+    const overviewStats = getTodayOverviewStats(this.state.tasks, today);
+    const activeTasks = overviewStats.pendingTasks;
     const overdueCount = activeTasks.filter((t) => isTaskOverdue(t, today)).length;
-    const dueTodayCount = activeTasks.filter((t) => t.dueDate === today).length;
-    const upcoming7Count = activeTasks.filter((t) => {
-      if (!t.dueDate) return false;
-      const diff = diffCalendarDays(today, t.dueDate);
-      return diff !== null && diff >= 0 && diff <= 7;
-    }).length;
     const undatedCount = activeTasks.filter((t) => !t.dueDate).length;
 
     const routinesTotal = this.state.routines.length;
     const routinesDone = this.state.routines.filter((r) => isRoutineDoneOnDate(r, today)).length;
 
-    const priorityTasks = activeTasks.slice(0, 5);
     const upcomingTasks = activeTasks
       .filter((t) => t.dueDate && (diffCalendarDays(today, t.dueDate) ?? 999) > 0)
       .sort((a, b) => a.dueDate.localeCompare(b.dueDate))
       .slice(0, 5);
 
+    const pendingMilestone = this.state.streak.pendingMilestone;
+    const milestoneMeta = pendingMilestone ? STREAK_MILESTONES.find((m) => m.days === pendingMilestone) : null;
+
     return `
       <div class="page-header">
         <div>
           <h1 class="page-title">${escapeHtml(getGreeting())}</h1>
-          <p class="page-subtitle">${escapeHtml(formatHumanDate(today, today))} — your campus action plan</p>
+          <p class="page-subtitle">${escapeHtml(formatHumanDate(today, today))} — calm focus for today</p>
         </div>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="goto-view" data-target="progress">
+          View weekly &amp; monthly progress →
+        </button>
       </div>
 
-      <section class="stats-grid" aria-label="At a glance summary">
-        <button type="button" class="stat-card ${overdueCount > 0 ? 'stat-danger' : ''}" data-action="goto-tasks-filter" data-status="${overdueCount > 0 ? 'overdue' : 'active'}">
-          <span class="stat-value">${overdueCount}</span>
-          <span class="stat-label">${overdueCount === 1 ? 'Overdue task' : 'Overdue tasks'}</span>
-        </button>
-        <button type="button" class="stat-card" data-action="goto-tasks-filter" data-status="active">
-          <span class="stat-value">${dueTodayCount}</span>
-          <span class="stat-label">Due today</span>
-        </button>
-        <button type="button" class="stat-card" data-action="goto-view" data-target="schedule">
-          <span class="stat-value">${upcoming7Count}</span>
-          <span class="stat-label">Next 7 days</span>
-        </button>
-        <button type="button" class="stat-card" data-action="goto-view" data-target="routines">
-          <span class="stat-value">${routinesDone}/${routinesTotal}</span>
-          <span class="stat-label">Routines today</span>
-        </button>
+      ${
+        milestoneMeta
+          ? `
+        <div class="celebration-banner" role="status">
+          <div>
+            <strong>Milestone reached: ${escapeHtml(milestoneMeta.label)}!</strong>
+            <span class="muted">You’ve stayed consistent for ${milestoneMeta.days} days. Keep your rhythm steady.</span>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="dismiss-milestone">Celebrate &amp; dismiss</button>
+        </div>
+      `
+          : ''
+      }
+
+      ${
+        streakSummary.atRiskToday
+          ? `
+        <div class="risk-banner" role="status">
+          <div>
+            <strong>Streak at risk today:</strong> Your ${streakSummary.currentStreak}-day study streak needs today’s goal before midnight${streakSummary.freezesRemaining > 0 ? ' (or 1 freeze token will be used)' : ' (0 freezes left)'}.
+          </div>
+          <button type="button" class="btn btn-primary btn-sm" data-action="quick-study-log" data-minutes="${this.state.streak.dailyGoalMinutes}" data-sessions="1">
+            Log ${this.state.streak.dailyGoalMinutes}m now
+          </button>
+        </div>
+      `
+          : ''
+      }
+
+      <!-- Today's Overview & Daily Progress Card (Screenshot 1) -->
+      <section class="card" style="margin-bottom:16px;" aria-labelledby="today-overview-heading">
+        <div class="card-header" style="margin-bottom:12px;">
+          <div>
+            <h2 class="card-title" id="today-overview-heading">Today’s Overview</h2>
+            <p class="card-subtitle">${escapeHtml(formatHumanDate(today, today))} · ${routinesDone}/${routinesTotal} routines checked · ${overdueCount} overdue</p>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="goto-tasks-filter" data-status="${overdueCount > 0 ? 'overdue' : 'active'}">
+            ${overdueCount > 0 ? `${overdueCount} overdue` : 'All tasks'}
+          </button>
+        </div>
+
+        <div class="stats-grid" style="margin-bottom:0;" aria-label="Today's summary stats">
+          <button type="button" class="stat-card stat-indigo" data-action="goto-tasks-filter" data-status="all">
+            <span class="stat-value">${overviewStats.totalActionCount}</span>
+            <span class="stat-label">Today’s Action Items</span>
+          </button>
+          <button type="button" class="stat-card stat-success" data-action="goto-tasks-filter" data-status="completed">
+            <span class="stat-value">${overviewStats.completedTodayCount}</span>
+            <span class="stat-label">Completed Today</span>
+          </button>
+          <button type="button" class="stat-card ${overdueCount > 0 ? 'stat-danger' : ''}" data-action="goto-tasks-filter" data-status="active">
+            <span class="stat-value">${overviewStats.pendingCount}</span>
+            <span class="stat-label">Pending Tasks</span>
+          </button>
+          <button type="button" class="stat-card stat-cyan" data-action="goto-view" data-target="progress">
+            <span class="stat-value">${overviewStats.dailyPercent}%</span>
+            <span class="stat-label">Daily Productivity</span>
+          </button>
+        </div>
+
+        <div class="daily-progress-wrap">
+          <div class="daily-progress-head">
+            <strong>Daily Progress</strong>
+            <span class="muted">${overviewStats.completedTodayCount} / ${overviewStats.totalActionCount} tasks completed (${overviewStats.dailyPercent}%)</span>
+          </div>
+          <div class="daily-progress-track" role="progressbar" aria-valuenow="${overviewStats.dailyPercent}" aria-valuemin="0" aria-valuemax="100" aria-label="Daily task progress">
+            <div class="daily-progress-fill" style="width:${overviewStats.dailyPercent}%"></div>
+          </div>
+        </div>
       </section>
 
-      <div class="grid-2">
+      <!-- Today's Action Plan (left) + Pending Tasks Window (right) -->
+      <div class="grid-2" style="margin-bottom:16px;">
         <div class="stack-md">
           <section class="card" aria-labelledby="priorities-heading">
             <div class="card-header">
               <div>
-                <h2 class="card-title" id="priorities-heading">Today’s priorities</h2>
-                <p class="card-subtitle">Sorted by overdue status, deadline, and urgency</p>
+                <h2 class="card-title" id="priorities-heading">Today’s Action Plan</h2>
+                <p class="card-subtitle">Completed tasks stay visible with status &amp; strikethrough</p>
               </div>
-              <button type="button" class="btn btn-ghost btn-sm" data-action="goto-tasks-filter" data-status="active">All (${activeTasks.length})</button>
+              <button type="button" class="btn btn-primary btn-sm" data-action="open-add-task">+ Add Task</button>
             </div>
             ${
-              priorityTasks.length > 0
-                ? `<ul class="task-list">${priorityTasks.map((t) => this.renderTaskRow(t, { compact: true })).join('')}</ul>`
+              overviewStats.actionPlanTasks.length > 0
+                ? `<ul class="task-list">${overviewStats.actionPlanTasks.map((t) => this.renderTaskRow(t, { compact: true, showStatusBadge: true })).join('')}</ul>`
                 : this.renderEmptyTasksState('general')
-            }
-          </section>
-
-          <section class="card" aria-labelledby="upcoming-heading">
-            <div class="card-header">
-              <div>
-                <h2 class="card-title" id="upcoming-heading">Upcoming deadlines</h2>
-                <p class="card-subtitle">
-                  ${undatedCount > 0 ? `${undatedCount} task${undatedCount === 1 ? '' : 's'} left without a deadline` : 'Explicit deadlines coming up next'}
-                </p>
-              </div>
-              <button type="button" class="btn btn-ghost btn-sm" data-action="goto-view" data-target="schedule">Schedule</button>
-            </div>
-            ${
-              upcomingTasks.length > 0
-                ? `<ul class="task-list">${upcomingTasks.map((t) => this.renderTaskRow(t, { compact: true })).join('')}</ul>`
-                : `<p class="muted" style="margin:0;">No future dated tasks yet. Add a deadline when one is announced—we never guess dates.</p>`
             }
           </section>
         </div>
 
         <div class="stack-md">
-          <section class="card" aria-labelledby="paste-box-heading">
-            <div class="card-header">
-              <div>
-                <h2 class="card-title" id="paste-box-heading">Paste campus announcements</h2>
-                <p class="card-subtitle">Turn syllabus lines, emails, or notes into reviewable tasks locally</p>
-              </div>
-            </div>
-            <form id="overview-paste-form" class="stack-sm">
-              <label class="sr-only" for="overview-paste-textarea">Paste announcements or notes</label>
-              <textarea
-                id="overview-paste-textarea"
-                class="textarea"
-                rows="4"
-                placeholder="Paste multi-line reminders here, e.g.&#10;- Submit lab report by Friday&#10;- Email advisor tomorrow&#10;- Review reading notes soon"
-              ></textarea>
-              <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:space-between;align-items:center;">
-                <span class="muted" style="font-size:0.78rem;">Offline parser • Unclear dates stay unset</span>
-                <button type="submit" class="btn btn-primary btn-sm">Review & parse tasks</button>
-              </div>
-            </form>
-          </section>
-
-          <section class="card" aria-labelledby="quick-add-heading">
-            <div class="card-header">
-              <div>
-                <h2 class="card-title" id="quick-add-heading">Quick task entry</h2>
-                <p class="card-subtitle">Saved immediately to your browser</p>
-              </div>
-            </div>
-            <form id="overview-quick-add-form" class="stack-sm">
-              <div class="field">
-                <label class="field-label" for="quick-title">What needs doing?</label>
-                <input class="input" id="quick-title" name="title" type="text" required placeholder="e.g., Turn in financial aid verification" />
-              </div>
-              <div class="form-grid form-grid-3">
-                <div class="field">
-                  <label class="field-label" for="quick-cat">Category</label>
-                  <select class="select" id="quick-cat" name="category">
-                    ${CATEGORIES.map((c) => `<option value="${c.id}">${escapeHtml(c.shortLabel)}</option>`).join('')}
-                  </select>
-                </div>
-                <div class="field">
-                  <label class="field-label" for="quick-pri">Priority</label>
-                  <select class="select" id="quick-pri" name="priority">
-                    ${PRIORITIES.map((p) => `<option value="${p.id}" ${p.id === 'medium' ? 'selected' : ''}>${escapeHtml(p.label)}</option>`).join('')}
-                  </select>
-                </div>
-                <div class="field">
-                  <label class="field-label" for="quick-date">Due date</label>
-                  <input class="input" id="quick-date" name="dueDate" type="date" />
-                </div>
-              </div>
-              <div style="display:flex;justify-content:flex-end;">
-                <button type="submit" class="btn btn-secondary btn-sm">+ Add to tasks</button>
-              </div>
-            </form>
-          </section>
+          ${this.renderPendingTasksWindow(overviewStats.pendingTasks)}
         </div>
       </div>
+
+      <!-- Study Streak & Focus Timer -->
+      <div class="streak-timer-grid">
+        ${this.renderStreakCard(streakSummary)}
+        ${this.renderFocusTimerCard()}
+      </div>
+
+      <!-- Capture & Upcoming Deadlines -->
+      <div class="grid-2" style="margin-bottom:16px;">
+        <section class="card" aria-labelledby="paste-box-heading">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title" id="paste-box-heading">Paste campus announcements</h2>
+              <p class="card-subtitle">Turn syllabus lines, emails, or notes into reviewable tasks locally</p>
+            </div>
+          </div>
+          <form id="overview-paste-form" class="stack-sm">
+            <label class="sr-only" for="overview-paste-textarea">Paste announcements or notes</label>
+            <textarea
+              id="overview-paste-textarea"
+              class="textarea"
+              rows="4"
+              placeholder="Paste multi-line reminders here, e.g.&#10;- Submit lab report by Friday&#10;- Email advisor tomorrow&#10;- Review reading notes soon"
+            ></textarea>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:space-between;align-items:center;">
+              <span class="muted" style="font-size:0.78rem;">Offline parser • Unclear dates stay unset</span>
+              <button type="submit" class="btn btn-primary btn-sm">Review &amp; parse tasks</button>
+            </div>
+          </form>
+        </section>
+
+        <section class="card" aria-labelledby="quick-add-heading">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title" id="quick-add-heading">Quick task entry</h2>
+              <p class="card-subtitle">Saved immediately to your browser</p>
+            </div>
+          </div>
+          <form id="overview-quick-add-form" class="stack-sm">
+            <div class="field">
+              <label class="field-label" for="quick-title">What needs doing?</label>
+              <input class="input" id="quick-title" name="title" type="text" required placeholder="e.g., Turn in financial aid verification" />
+            </div>
+            <div class="form-grid form-grid-3">
+              <div class="field">
+                <label class="field-label" for="quick-cat">Category</label>
+                <select class="select" id="quick-cat" name="category">
+                  ${CATEGORIES.map((c) => `<option value="${c.id}">${escapeHtml(c.shortLabel)}</option>`).join('')}
+                </select>
+              </div>
+              <div class="field">
+                <label class="field-label" for="quick-pri">Priority</label>
+                <select class="select" id="quick-pri" name="priority">
+                  ${PRIORITIES.map((p) => `<option value="${p.id}" ${p.id === 'medium' ? 'selected' : ''}>${escapeHtml(p.label)}</option>`).join('')}
+                </select>
+              </div>
+              <div class="field">
+                <label class="field-label" for="quick-date">Due date</label>
+                <input class="input" id="quick-date" name="dueDate" type="date" />
+              </div>
+            </div>
+            <div style="display:flex;justify-content:flex-end;">
+              <button type="submit" class="btn btn-secondary btn-sm">+ Add to tasks</button>
+            </div>
+          </form>
+        </section>
+      </div>
+
+      <section class="card" aria-labelledby="upcoming-heading">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title" id="upcoming-heading">Upcoming deadlines</h2>
+            <p class="card-subtitle">
+              ${undatedCount > 0 ? `${undatedCount} task${undatedCount === 1 ? '' : 's'} left without a deadline` : 'Explicit deadlines coming up next'}
+            </p>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="goto-view" data-target="schedule">Full schedule →</button>
+        </div>
+        ${
+          upcomingTasks.length > 0
+            ? `<ul class="task-list">${upcomingTasks.map((t) => this.renderTaskRow(t, { compact: true })).join('')}</ul>`
+            : `<p class="muted" style="margin:0;">No future dated tasks yet. Add a deadline when one is announced—we never guess dates.</p>`
+        }
+      </section>
     `;
   }
 
@@ -1122,7 +1934,17 @@ class CampusPulseApp {
   renderTasksView() {
     const today = this.todayKey();
     const filters = this.state.preferences.taskFilters;
-    const filtered = sortTasks(filterTasks(this.state.tasks, filters, today), filters.sort, today);
+    let filtered = filterTasks(this.state.tasks, filters, today);
+
+    // Keep newly completed tasks briefly visible with strikethrough animation before filtering out
+    if (filters.status === 'active' && this.justCompletedIds.size > 0) {
+      const animatingCompleted = this.state.tasks.filter(
+        (t) => t.completed && this.justCompletedIds.has(t.id) && !filtered.some((f) => f.id === t.id)
+      );
+      filtered = [...animatingCompleted, ...filtered];
+    }
+
+    const sorted = sortTasks(filtered, filters.sort, today);
 
     return `
       <div class="page-header">
@@ -1172,7 +1994,7 @@ class CampusPulseApp {
           <div class="field">
             <label class="field-label" for="tasks-sort-select">Sort by</label>
             <select id="tasks-sort-select" class="select" data-filter-field="sort">
-              <option value="smart" ${filters.sort === 'smart' ? 'selected' : ''}>Urgency & deadline</option>
+              <option value="smart" ${filters.sort === 'smart' ? 'selected' : ''}>Urgency &amp; deadline</option>
               <option value="dueDate" ${filters.sort === 'dueDate' ? 'selected' : ''}>Soonest deadline</option>
               <option value="newest" ${filters.sort === 'newest' ? 'selected' : ''}>Recently added</option>
             </select>
@@ -1188,8 +2010,8 @@ class CampusPulseApp {
         </div>
 
         ${
-          filtered.length > 0
-            ? `<ul class="task-list">${filtered.map((t) => this.renderTaskRow(t)).join('')}</ul>`
+          sorted.length > 0
+            ? `<ul class="task-list">${sorted.map((t) => this.renderTaskRow(t, { showStatusBadge: true })).join('')}</ul>`
             : this.renderEmptyTasksState(this.state.tasks.length === 0 ? 'general' : 'filtered')
         }
       </section>
@@ -1213,8 +2035,8 @@ class CampusPulseApp {
           <h1 class="page-title">Schedule</h1>
           <p class="page-subtitle">Deadlines grouped by local calendar day, with overdue items highlighted</p>
         </div>
-        <label style="display:inline-flex;align-items:center;gap:8px;font-size:0.86rem;font-weight:600;cursor:pointer;">
-          <input type="checkbox" id="schedule-show-completed" ${this.scheduleShowCompleted ? 'checked' : ''} />
+        <label class="inline-check-label">
+          <input type="checkbox" class="task-check" id="schedule-show-completed" ${this.scheduleShowCompleted ? 'checked' : ''} />
           Show completed
         </label>
       </div>
@@ -1234,7 +2056,7 @@ class CampusPulseApp {
                 </h2>
                 <span class="badge badge-overdue">Needs attention</span>
               </div>
-              <ul class="task-list">${overdue.map((t) => this.renderTaskRow(t, { compact: true })).join('')}</ul>
+              <ul class="task-list">${overdue.map((t) => this.renderTaskRow(t, { compact: true, showStatusBadge: true })).join('')}</ul>
             </section>
           `
               : ''
@@ -1250,7 +2072,7 @@ class CampusPulseApp {
                   <h2 class="schedule-group-title" id="sched-day-${grp.dateKey}">${escapeHtml(formatHumanDate(grp.dateKey, today))}</h2>
                   <span class="badge badge-neutral">${grp.tasks.length} task${grp.tasks.length === 1 ? '' : 's'}</span>
                 </div>
-                <ul class="task-list">${grp.tasks.map((t) => this.renderTaskRow(t, { compact: true })).join('')}</ul>
+                <ul class="task-list">${grp.tasks.map((t) => this.renderTaskRow(t, { compact: true, showStatusBadge: true })).join('')}</ul>
               </section>
             `
                   )
@@ -1268,7 +2090,7 @@ class CampusPulseApp {
                   <p class="card-subtitle">Tasks without an explicit deadline—click Edit whenever you want to assign a date.</p>
                 </div>
               </div>
-              <ul class="task-list">${unscheduled.map((t) => this.renderTaskRow(t, { compact: true })).join('')}</ul>
+              <ul class="task-list">${unscheduled.map((t) => this.renderTaskRow(t, { compact: true, showStatusBadge: true })).join('')}</ul>
             </section>
           `
               : ''
@@ -1325,13 +2147,15 @@ class CampusPulseApp {
                 return `
                   <div class="routine-row">
                     <div class="routine-main">
-                      <input
-                        type="checkbox"
-                        class="task-check"
-                        data-toggle-routine="${escapeHtml(r.id)}"
-                        aria-label="Check in ${escapeHtml(r.title)} for today (${escapeHtml(today)})"
-                        ${isDoneToday ? 'checked' : ''}
-                      />
+                      <span class="task-check-wrap">
+                        <input
+                          type="checkbox"
+                          class="task-check"
+                          data-toggle-routine="${escapeHtml(r.id)}"
+                          aria-label="Check in ${escapeHtml(r.title)} for today (${escapeHtml(today)})"
+                          ${isDoneToday ? 'checked' : ''}
+                        />
+                      </span>
                       <div>
                         <div class="task-title-line">
                           <span class="task-title" style="${isDoneToday ? 'text-decoration:line-through;color:var(--ink-muted);' : ''}">${escapeHtml(r.title)}</span>
@@ -1340,11 +2164,12 @@ class CampusPulseApp {
                         <div class="task-meta">
                           <span class="badge badge-neutral">${escapeHtml(catLabel)}</span>
                           <span class="badge badge-neutral">${escapeHtml(r.timeHint)}</span>
+                          <span class="badge ${isDoneToday ? 'badge-status-completed' : 'badge-status-pending'}">${isDoneToday ? 'Completed' : 'Pending'}</span>
                         </div>
                       </div>
                     </div>
 
-                    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                       <div class="routine-dots" aria-label="Last 7 days for ${escapeHtml(r.title)}">
                         ${last7
                           .map((dKey) => {
@@ -1370,20 +2195,29 @@ class CampusPulseApp {
   }
 
   /* -------- 5. Progress -------- */
-  renderProgressView() {
+  renderProgressView(streakSummary) {
     const today = this.todayKey();
-    const { includeSampleInCharts, pulseMonth, pieScope } = this.state.preferences;
+    const { includeSampleInCharts, pulseMonth, pieScope, heatmapMode } = this.state.preferences;
 
     const userCompleted = this.state.tasks.filter((t) => !t.isSample && t.completed).length;
-    const userActive = this.state.tasks.filter((t) => !t.isSample && !t.completed).length;
-    const sampleCompleted = this.state.tasks.filter((t) => t.isSample && t.completed).length;
-    const routinesDone = this.state.routines.filter((r) => isRoutineDoneOnDate(r, today)).length;
+    const totalStudyMinutes = Object.values(this.state.streak.dailyLog || {}).reduce(
+      (sum, entry) => sum + (entry.minutes || 0),
+      0
+    );
 
     const weeklySeries = getWeeklySeries(this.state.tasks, today, includeSampleInCharts);
     const weeklyChart = renderWeeklyChartSvg(weeklySeries, today);
 
-    const pulseCells = getMonthlyPulseMap(this.state.tasks, pulseMonth, includeSampleInCharts);
-    const selectedCell = pulseCells.find((c) => c.dateKey === this.selectedPulseDate) || pulseCells.find((c) => c.dateKey === today) || pulseCells[0];
+    const studyCells = getMonthlyStudyHeatmap(this.state.streak, pulseMonth);
+    const taskCells = getMonthlyPulseMap(this.state.tasks, pulseMonth, includeSampleInCharts);
+    const taskCellMap = new Map(taskCells.map((c) => [c.dateKey, c]));
+
+    const selectedDateKey =
+      studyCells.find((c) => c.dateKey === this.selectedPulseDate)?.dateKey ||
+      studyCells.find((c) => c.dateKey === today)?.dateKey ||
+      studyCells[0]?.dateKey;
+    const selectedStudy = studyCells.find((c) => c.dateKey === selectedDateKey);
+    const selectedTasks = taskCellMap.get(selectedDateKey) || { userCount: 0, sampleCount: 0, total: 0, userTasks: [], sampleTasks: [] };
 
     const pieBreakdown = getCategoryBreakdown(this.state.tasks, {
       scope: pieScope,
@@ -1394,37 +2228,44 @@ class CampusPulseApp {
     return `
       <div class="page-header">
         <div>
-          <h1 class="page-title">Progress</h1>
-          <p class="page-subtitle">Calculated directly from your saved tasks using local calendar dates</p>
+          <h1 class="page-title">Progress &amp; Streaks</h1>
+          <p class="page-subtitle">Calculated from your saved study sessions and tasks using local calendar dates</p>
         </div>
-        <label style="display:inline-flex;align-items:center;gap:8px;font-size:0.86rem;font-weight:600;cursor:pointer;">
-          <input type="checkbox" id="toggle-sample-charts" ${includeSampleInCharts ? 'checked' : ''} />
-          Include sample activity in charts
+        <label class="inline-check-label">
+          <input type="checkbox" class="task-check" id="toggle-sample-charts" ${includeSampleInCharts ? 'checked' : ''} />
+          Include sample activity in task charts
         </label>
       </div>
 
-      <section class="stats-grid" aria-label="Recorded activity counts">
+      <section class="stats-grid" aria-label="Study streak and recorded activity counts">
+        <div class="stat-card stat-indigo">
+          <span class="stat-value">${streakSummary.currentStreak}d</span>
+          <span class="stat-label">Current study streak</span>
+        </div>
+        <div class="stat-card stat-cyan">
+          <span class="stat-value">${streakSummary.longestStreak}d</span>
+          <span class="stat-label">Longest study streak</span>
+        </div>
         <div class="stat-card">
+          <span class="stat-value">${totalStudyMinutes}m</span>
+          <span class="stat-label">Total study time logged</span>
+        </div>
+        <div class="stat-card stat-success">
           <span class="stat-value">${userCompleted}</span>
           <span class="stat-label">Your completed tasks</span>
         </div>
-        <div class="stat-card">
-          <span class="stat-value">${userActive}</span>
-          <span class="stat-label">Your active tasks</span>
-        </div>
-        <div class="stat-card">
-          <span class="stat-value">${sampleCompleted}</span>
-          <span class="stat-label">Sample completed</span>
-        </div>
-        <div class="stat-card">
-          <span class="stat-value">${routinesDone}/${this.state.routines.length}</span>
-          <span class="stat-label">Routines checked today</span>
-        </div>
       </section>
+
+      <div style="margin-bottom:16px;">
+        ${this.renderStreakCard(streakSummary)}
+      </div>
+
+      <!-- Weekly Progress & Monthly Progress Windows (Screenshot 2) -->
+      ${this.renderWeeklyAndMonthlyProgressWindows()}
 
       ${
         userCompleted === 0
-          ? `<div class="notice-box">You haven’t checked off one of your own tasks yet. Complete any personal or pasted task to record your own progress alongside (or without) sample items.</div>`
+          ? `<div class="notice-box">You haven’t checked off one of your own tasks yet. Complete any personal or pasted task to record your own task completions alongside your study sessions.</div>`
           : ''
       }
 
@@ -1432,7 +2273,7 @@ class CampusPulseApp {
         <section class="card" aria-labelledby="weekly-chart-heading">
           <div class="card-header">
             <div>
-              <h2 class="card-title" id="weekly-chart-heading">Weekly progress</h2>
+              <h2 class="card-title" id="weekly-chart-heading">Weekly completion graph</h2>
               <p class="card-subtitle">Completed tasks per day (last 7 local days)</p>
             </div>
           </div>
@@ -1457,10 +2298,16 @@ class CampusPulseApp {
       <section class="card" style="margin-top:16px;" aria-labelledby="pulse-map-heading">
         <div class="pulse-header">
           <div>
-            <h2 class="card-title" id="pulse-map-heading">Monthly pulse map — ${escapeHtml(formatMonthTitle(pulseMonth))}</h2>
-            <p class="card-subtitle">Completed tasks per local calendar date. Select any day to inspect details.</p>
+            <h2 class="card-title" id="pulse-map-heading">Monthly calendar heatmap — ${escapeHtml(formatMonthTitle(pulseMonth))}</h2>
+            <p class="card-subtitle">
+              ${heatmapMode === 'study' ? 'Darker color means more study time logged. Select any date to inspect.' : 'Completed tasks per local calendar date. Select any date to inspect.'}
+            </p>
           </div>
           <div class="pulse-nav">
+            <div style="display:inline-flex;gap:4px;" role="group" aria-label="Heatmap metric">
+              <button type="button" class="chip-btn" data-action="heatmap-mode" data-mode="study" aria-pressed="${heatmapMode === 'study'}">Study time</button>
+              <button type="button" class="chip-btn" data-action="heatmap-mode" data-mode="tasks" aria-pressed="${heatmapMode === 'tasks'}">Tasks done</button>
+            </div>
             <button type="button" class="btn btn-secondary btn-sm" data-action="pulse-prev-month" aria-label="Previous month">‹ Prev</button>
             <button type="button" class="btn btn-secondary btn-sm" data-action="pulse-this-month">Today</button>
             <button type="button" class="btn btn-secondary btn-sm" data-action="pulse-next-month" aria-label="Next month">Next ›</button>
@@ -1471,18 +2318,28 @@ class CampusPulseApp {
           <span>Sun</span><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span>
         </div>
 
-        <div class="pulse-grid" role="grid" aria-label="Monthly completion heatmap for ${escapeHtml(formatMonthTitle(pulseMonth))}">
-          ${pulseCells
+        <div class="pulse-grid" role="grid" aria-label="Monthly heatmap for ${escapeHtml(formatMonthTitle(pulseMonth))}">
+          ${studyCells
             .map((cell) => {
+              const tCell = taskCellMap.get(cell.dateKey) || { userCount: 0, sampleCount: 0, total: 0 };
               let levelClass = '';
-              if (cell.userCount >= 3 || (cell.total >= 3 && cell.userCount > 0)) levelClass = 'level-3';
-              else if (cell.userCount === 2 || (cell.total === 2 && cell.userCount > 0)) levelClass = 'level-2';
-              else if (cell.userCount === 1) levelClass = 'level-1';
-              else if (cell.sampleCount > 0) levelClass = 'is-sample-only';
+              let subText = '';
+
+              if (heatmapMode === 'study') {
+                if (cell.heatLevel > 0) levelClass = `level-${cell.heatLevel}`;
+                else if (cell.frozen) levelClass = 'is-frozen-cell';
+                subText = cell.minutes > 0 ? `${cell.minutes}m` : cell.frozen ? '❄' : '';
+              } else {
+                if (tCell.userCount >= 3 || (tCell.total >= 3 && tCell.userCount > 0)) levelClass = 'level-4';
+                else if (tCell.userCount === 2 || (tCell.total === 2 && tCell.userCount > 0)) levelClass = 'level-3';
+                else if (tCell.userCount === 1) levelClass = 'level-1';
+                else if (tCell.sampleCount > 0) levelClass = 'is-sample-only';
+                subText = tCell.total > 0 ? `${tCell.total}✓` : '';
+              }
 
               const isToday = cell.dateKey === today;
-              const isSelected = selectedCell && cell.dateKey === selectedCell.dateKey;
-              const ariaText = `${formatHumanDate(cell.dateKey, today)}: ${cell.userCount} yours, ${cell.sampleCount} sample completed`;
+              const isSelected = selectedDateKey === cell.dateKey;
+              const ariaText = `${formatHumanDate(cell.dateKey, today)}: ${cell.minutes} min study${cell.frozen ? ' (streak freeze used)' : ''}, ${tCell.userCount} your tasks, ${tCell.sampleCount} sample tasks completed`;
 
               return `
                 <button
@@ -1493,7 +2350,7 @@ class CampusPulseApp {
                   aria-label="${escapeHtml(ariaText)}"
                 >
                   <span>${cell.dayOfMonth}</span>
-                  ${cell.total > 0 ? `<span class="pulse-count">${cell.total}✓</span>` : ''}
+                  ${subText ? `<span class="pulse-count">${escapeHtml(subText)}</span>` : ''}
                 </button>
               `;
             })
@@ -1501,25 +2358,40 @@ class CampusPulseApp {
         </div>
 
         <div class="chart-legend" style="margin-top:12px;">
-          <span class="legend-item"><span class="legend-swatch" style="background:var(--surface-subtle);border:1px solid var(--border);"></span>0 completed</span>
-          <span class="legend-item"><span class="legend-swatch" style="background:#dbe4ff;"></span>1 yours</span>
-          <span class="legend-item"><span class="legend-swatch" style="background:#91a7ff;"></span>2 yours</span>
-          <span class="legend-item"><span class="legend-swatch" style="background:#3b5bdb;"></span>3+ yours</span>
-          <span class="legend-item"><span class="legend-swatch" style="background:#f3f0ff;border:1px dashed #9775fa;"></span>Sample only</span>
+          ${
+            heatmapMode === 'study'
+              ? `
+            <span class="legend-item"><span class="legend-swatch" style="background:var(--heat-0);border:1px solid var(--border);"></span>0m</span>
+            <span class="legend-item"><span class="legend-swatch" style="background:var(--heat-1);"></span>1–29m</span>
+            <span class="legend-item"><span class="legend-swatch" style="background:var(--heat-2);"></span>30–59m</span>
+            <span class="legend-item"><span class="legend-swatch" style="background:var(--heat-3);"></span>60–89m</span>
+            <span class="legend-item"><span class="legend-swatch" style="background:var(--heat-4);"></span>90m+</span>
+            <span class="legend-item"><span class="legend-swatch" style="background:var(--cyan-soft);border:1px dashed var(--accent-secondary);"></span>Freeze used</span>
+          `
+              : `
+            <span class="legend-item"><span class="legend-swatch" style="background:var(--heat-0);border:1px solid var(--border);"></span>0 completed</span>
+            <span class="legend-item"><span class="legend-swatch" style="background:var(--heat-1);"></span>1 yours</span>
+            <span class="legend-item"><span class="legend-swatch" style="background:var(--heat-3);"></span>2 yours</span>
+            <span class="legend-item"><span class="legend-swatch" style="background:var(--heat-4);"></span>3+ yours</span>
+            <span class="legend-item"><span class="legend-swatch" style="background:var(--sample-bg);border:1px dashed var(--sample-border);"></span>Sample only</span>
+          `
+          }
         </div>
 
         ${
-          selectedCell
+          selectedStudy
             ? `
           <div class="pulse-detail" aria-live="polite">
-            <strong>${escapeHtml(formatHumanDate(selectedCell.dateKey, today))}</strong>:
+            <strong>${escapeHtml(formatHumanDate(selectedStudy.dateKey, today))}</strong>:
+            <span>${selectedStudy.minutes} min study (${selectedStudy.sessions} session${selectedStudy.sessions === 1 ? '' : 's'})${selectedStudy.frozen ? ' • Streak freeze applied' : ''}</span>
+            <span class="muted"> · </span>
             ${
-              selectedCell.total === 0
+              selectedTasks.total === 0
                 ? '<span class="muted">No completed tasks recorded on this date.</span>'
-                : `<span>${selectedCell.userCount} recorded by you${selectedCell.sampleCount > 0 ? `, ${selectedCell.sampleCount} sample` : ''}.</span>
+                : `<span>${selectedTasks.userCount} task${selectedTasks.userCount === 1 ? '' : 's'} by you${selectedTasks.sampleCount > 0 ? `, ${selectedTasks.sampleCount} sample` : ''}.</span>
                    <ul style="margin:6px 0 0;padding-left:18px;">
-                     ${selectedCell.userTasks.map((t) => `<li>${escapeHtml(t.title)}</li>`).join('')}
-                     ${selectedCell.sampleTasks.map((t) => `<li>${escapeHtml(t.title)} <span class="badge badge-sample">Sample</span></li>`).join('')}
+                     ${selectedTasks.userTasks.map((t) => `<li>${escapeHtml(t.title)}</li>`).join('')}
+                     ${selectedTasks.sampleTasks.map((t) => `<li>${escapeHtml(t.title)} <span class="badge badge-sample">Sample</span></li>`).join('')}
                    </ul>`
             }
           </div>
